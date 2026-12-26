@@ -72,6 +72,13 @@ void buf_add(struct buf *b, const void *p, size_t n) {
 	b->len += n;
 }
 
+void buf_drop(struct buf *b, size_t n) {
+	if (!n)
+		return;
+	b->len -= n;
+	memmove(b->p, b->p + n, b->len);
+}
+
 void buf_free(struct buf *b) {
 	free(b->p);
 	*b = (struct buf){0};

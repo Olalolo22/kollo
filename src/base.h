@@ -28,4 +28,5 @@ struct buf {
 // count them as added: do that by raising len.
 char *buf_room(struct buf *b, size_t n);
 void buf_add(struct buf *b, const void *p, size_t n);
+void buf_drop(struct buf *b, size_t n); // takes the first n bytes away
 void buf_free(struct buf *b);

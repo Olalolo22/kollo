@@ -104,8 +104,7 @@ static bool ahead(struct reader *r, size_t n) {
 	struct buf *b = &r->b;
 	if (b->len - r->pos >= n)
 		return true;
-	memmove(b->p, b->p + r->pos, b->len - r->pos);
-	b->len -= r->pos;
+	buf_drop(b, r->pos);
 	r->pos = 0;
 	size_t want = n > 1 << 20 ? n : 1 << 20;
 	buf_room(b, want);

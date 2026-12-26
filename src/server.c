@@ -114,14 +114,10 @@ static bool send_replies(struct conn *k) {
 // tidy_buffers drops what has been dealt with.
 static void tidy_buffers(struct conn *k) {
 	struct buf *in = &k->in, *out = &k->c.out;
-	if (k->used) {
-		memmove(in->p, in->p + k->used, in->len - k->used);
-		in->len -= k->used;
-		k->used = 0;
-	}
+	buf_drop(in, k->used);
+	k->used = 0;
 	if (k->sent == out->len || k->sent > MAX_WAITING) {
-		memmove(out->p, out->p + k->sent, out->len - k->sent);
-		out->len -= k->sent;
+		buf_drop(out, k->sent);
 		for (int i = 0; i < k->c.gates; i++)
 			k->c.gate[i].from -= k->sent;
 		k->sent = 0;
