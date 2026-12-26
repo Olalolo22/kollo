@@ -515,7 +515,7 @@ static struct buf frames[2];      // one filling, one with the scribe
 static struct buf *filling = &frames[0];
 static u64 written = 1;           // version of the newest write; 1 is for everything loaded
 static u64 pushed_version = 1, saved_version = 1;
-static u64 pushed_frame, saved_frame;
+static u64 pushed_frame, saved_frame; // equal, unless one is with the scribe
 
 void journal_start(const char *folder, size_t size, struct table *t, int bell) {
 	dir = openat(AT_FDCWD, folder, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -580,15 +580,15 @@ u64 journal_set(const char *key, u32 klen, const char *val, u32 vlen) {
 }
 
 void journal_push(void) {
-	if (filling->len == FRAME_SIZE)
+	// The scribe may be done already without us having noticed. Wait for
+	// journal_collect all the same, or replies to that frame are held up until
+	// the next one is saved too.
+	if (filling->len == FRAME_SIZE || saved_frame != pushed_frame)
 		return;
+	size_t records = filling->len - FRAME_SIZE;
 	int finished = -1;
 	pthread_mutex_lock(&shared.lock);
-	if (shared.busy) {
-		pthread_mutex_unlock(&shared.lock);
-		return;
-	}
-	if (!fits(filling->len - FRAME_SIZE)) {
+	if (!fits(records)) {
 		// journal_room promised that the next log is there. The scribe is
 		// idle, so everything in this one is on disk.
 		finished = now.fd;
@@ -597,7 +597,7 @@ void journal_push(void) {
 		shared.bytes += now.at;
 		take_next();
 	}
-	shared.frame = filling;
+	shared.frame = filling; // from here on it belongs to the scribe
 	shared.to = now;
 	shared.number = ++pushed_frame;
 	shared.busy = true;
@@ -606,7 +606,7 @@ void journal_push(void) {
 
 	if (finished >= 0)
 		close(finished);
-	now.at += frame_bytes(filling->len - FRAME_SIZE);
+	now.at += frame_bytes(records);
 	pushed_version = written;
 	filling = filling == &frames[0] ? &frames[1] : &frames[0];
 	frame_begin(filling);
