@@ -33,6 +33,8 @@ static void put(const struct arg *key, const char *val, u32 n) {
 static void ping(struct client *c, const struct arg *v, int n) {
 	if (n == 1)
 		reply(&c->out, "+PONG");
+	else if (n > 2)
+		reply(&c->out, "-ERR wrong number of arguments for 'ping' command");
 	else
 		reply_bulk(&c->out, v[1].p, v[1].n);
 }
@@ -139,7 +141,7 @@ static const struct command {
 	int least, most; // words, counting the name
 	bool at_once;    // runs even between MULTI and EXEC
 } commands[] = {
-    {"ping", ping, 1, 2, false},
+    {"ping", ping, 1, MAX_ARGS, false}, // Redis only counts the words when it runs
     {"get", get, 2, 2, false},
     {"set", set, 3, 4, false},
     {"incrby", incrby, 3, 3, false},
@@ -236,10 +238,6 @@ void client_release(struct client *c) {
 bool client_run(struct client *c, const struct arg *v, int n) {
 	size_t from = c->out.len;
 	seen = 0;
-	if (!journal_loaded()) {
-		reply(&c->out, "-LOADING kollo is loading the dataset in memory");
-		return true;
-	}
 	const struct command *cmd = lookup(&v[0]);
 	if (!cmd || n < cmd->least || n > cmd->most) {
 		char line[128];
@@ -251,7 +249,20 @@ bool client_run(struct client *c, const struct arg *v, int n) {
 		else
 			snprintf(line, sizeof line, "-ERR wrong number of arguments for '%s' command", cmd->name);
 		c->spoiled |= c->multi;
+		if (cmd && cmd->run == exec) { // however it's spelled, EXEC ends it
+			snprintf(line, sizeof line, "-EXECABORT Transaction discarded because of: "
+			                            "wrong number of arguments for 'exec' command");
+			end_transaction(c);
+		}
 		reply(&c->out, line);
+		return true;
+	}
+	// Until everything is back, "no such key" would be a lie, so say nothing.
+	// MULTI and EXEC still count: if loading ends in the middle of a
+	// transaction, the second half must not run on its own.
+	if (!journal_loaded() && cmd->run != multi && cmd->run != exec) {
+		c->spoiled |= c->multi;
+		reply(&c->out, "-LOADING kollo is loading the dataset in memory");
 		return true;
 	}
 	size_t need = cmd->run == exec && !c->spoiled ? c->queue_cost : cost(cmd, v);
