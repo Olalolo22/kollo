@@ -2,7 +2,7 @@
 // against the clock to find the worst pause a single new key can cause.
 //
 //	table_test [keys]
-#include "../src/table.h"
+#include "../../src/table.h"
 
 #include <stdio.h>
 #include <stdlib.h>
