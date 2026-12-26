@@ -10,6 +10,10 @@ build/table_test: test/c/table_test.c src/table.c src/base.c $(HEADERS)
 	@mkdir -p build
 	$(CC) $(FLAGS) -o $@ $(filter %.c,$^)
 
+build/load: test/c/load.c
+	@mkdir -p build
+	$(CC) $(FLAGS) -o $@ $<
+
 build/fakedisk.so: test/c/fakedisk.c
 	@mkdir -p build
 	$(CC) $(FLAGS) -shared -fPIC -o $@ $< -ldl
