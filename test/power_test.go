@@ -326,6 +326,7 @@ func TestPowerCut(t *testing.T) {
 	before := facts{} // promised in earlier lives
 	var visit atomic.Int64
 	var checked, promises atomic.Int64
+	tidied := 0
 	r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 0))
 
 	for life := range lives {
@@ -335,6 +336,7 @@ func TestPowerCut(t *testing.T) {
 		k.disk = newFakeDisk(t)
 		os.WriteFile(filepath.Join(k.disk, "slow"), fmt.Appendf(nil, "%d", []int{1500, 0, 300}[life%3]), 0o644)
 		k.startAndWait()
+		var rec record
 
 		var stop atomic.Bool
 		var wg sync.WaitGroup
@@ -354,32 +356,42 @@ func TestPowerCut(t *testing.T) {
 		for range 4 {
 			time.Sleep(time.Duration(20+rand.IntN(120)) * time.Millisecond)
 			k.kill()
-			readTrace(t, k.disk) // drops a line that was cut short
+			rec.collect(t, k)
 			k.start()
 		}
 		time.Sleep(100 * time.Millisecond)
 		k.kill()
 		stop.Store(true)
 		wg.Wait()
-
-		lines := readTrace(t, k.disk)
+		rec.collect(t, k)
+		lines := rec.lines
 		said := w.whatWasTold(t, lines)
 		promises.Add(int64(len(said)))
-
-		// The record has to explain every byte that is really there, or it
-		// isn't worth much.
 		all := newDisk(files)
 		for _, l := range lines {
 			all.apply(l)
+			if l.what == renamed && bytes.HasPrefix(l.p, []byte("snap")) {
+				tidied++
+			}
 		}
-		if err := sameFiles(k.dir, all.after(r, 1)); err != nil {
+		if err := all.explains(k.dir); err != nil {
 			t.Fatalf("the record is incomplete: %v", err)
 		}
 
-		// Cut the power.
+		// Cut the power. Half of the time close to where a file is created,
+		// renamed or removed, because those moments are rare and delicate.
+		var delicate []int
+		for i, l := range lines {
+			if l.what == open || l.what == renamed || l.what == removed || l.what == start {
+				delicate = append(delicate, i)
+			}
+		}
 		where := make([]int, cuts/lives)
 		for i := range where {
 			where[i] = r.IntN(len(lines) + 1)
+			if i%2 == 0 {
+				where[i] = min(len(lines), max(0, delicate[r.IntN(len(delicate))]-3+r.IntN(12)))
+			}
 		}
 		slices.Sort(where)
 		type job struct {
@@ -429,5 +441,61 @@ func TestPowerCut(t *testing.T) {
 	if n := w.clashes.Load(); n != 0 {
 		t.Errorf("WATCH let two visitors take the same step %d times", n)
 	}
-	t.Logf("%d power cuts, %d kills, %d visits, %d answers checked", checked.Load(), lives*5, visit.Load(), promises.Load())
+	if tidied == 0 {
+		t.Error("the logs were never tidied, so that wasn't tested")
+	}
+	t.Logf("%d power cuts, %d kills, %d visits, %d promises, logs tidied %d times",
+		checked.Load(), lives*5, visit.Load(), promises.Load(), tidied)
+}
+
+// TestPowerCutWhileStarting covers a rare moment that decides whether tidying
+// is safe. kollo is killed just after giving a file its real name, before that
+// name is permanent. It starts again, sees the file, and relies on it. Then the
+// power goes out. This tries every step of that second start.
+func TestPowerCutWhileStarting(t *testing.T) {
+	r := rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), 3))
+	cuts := 0
+	for _, name := range []string{"snap-", "log-"} {
+		k := newKollo(t, t.TempDir())
+		k.logSize = powerLogSize
+		k.disk = newFakeDisk(t)
+		k.startAndWait()
+		var rec record
+		k.mayStop = true
+		os.WriteFile(filepath.Join(k.disk, "kill"), []byte(name), 0o644)
+		c := k.dial()
+		var told int64
+		for told < 100000 {
+			got, err := c.do("INCRBY", "n", "1")
+			if err != nil {
+				break
+			}
+			told = got.number()
+		}
+		if told == 100000 {
+			t.Fatal("it was never killed")
+		}
+		<-k.exited
+		os.Remove(filepath.Join(k.disk, "kill"))
+		rec.collect(t, k)
+		before := len(rec.lines)
+		k.startAndWait()
+		k.kill()
+		rec.collect(t, k)
+
+		d := newDisk(nil)
+		for i, l := range rec.lines {
+			for range 20 {
+				if i < before {
+					break
+				}
+				if err := inspect(t, d.after(r, 0.5), facts{"n": told}, facts{}); err != nil {
+					t.Fatalf("killed after renaming to %s, power cut at step %d of the next start: %v", name, i-before, err)
+				}
+				cuts++
+			}
+			d.apply(l)
+		}
+	}
+	t.Logf("%d power cuts", cuts)
 }

@@ -2,6 +2,7 @@ package test
 
 import (
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"strconv"
 	"sync"
@@ -106,45 +107,60 @@ func TestNeverForgetsWhileLoading(t *testing.T) {
 	}
 	k.kill()
 
-	loading, answers := 0, 0
-	k.start()
-	for end := time.Now().Add(10 * time.Second); answers < 100; {
-		if time.Now().After(end) {
-			t.Fatalf("still loading after 10 seconds: %s", k.said)
-		}
-		c, err := dial(k.addr)
-		if err != nil {
-			continue
-		}
-		for answers < 100 {
-			// A whole transaction in one go has to work out whole or not at all,
-			// also when loading ends half way through it.
-			c.Write([]byte(encode("GET", "key:"+strconv.Itoa(rand.IntN(keys))) + encode("MULTI") +
-				encode("INCRBY", "one", "1") + encode("INCRBY", "two", "1") + encode("EXEC")))
-			var r [5]reply
-			for i := range r {
-				if r[i], err = readReply(c.r); err != nil {
-					t.Fatal(err)
+	loading, starts := 0, setting("STARTS", 8)
+	for range starts {
+		answers := 0
+		k.start()
+		for end := time.Now().Add(10 * time.Second); answers < 100; {
+			if time.Now().After(end) {
+				t.Fatalf("still loading after 10 seconds: %s", k.said)
+			}
+			c, err := dial(k.addr)
+			if err != nil {
+				continue
+			}
+			for answers < 100 {
+				// A transaction has to work out whole or not at all, also when
+				// loading ends half way through it. The commands go out one by
+				// one, so that it can.
+				ask := [][]string{{"GET", "key:" + strconv.Itoa(rand.IntN(keys))}, {"MULTI"}}
+				for i := range 8 {
+					ask = append(ask, []string{"INCRBY", fmt.Sprintf("part:%d", i), "1"})
+				}
+				ask = append(ask, []string{"EXEC"})
+				for _, words := range ask {
+					io.WriteString(c, encode(words...))
+				}
+				for i := range ask {
+					r, err := readReply(c.r)
+					if err != nil {
+						t.Fatalf("%v, %s", err, k.said)
+					}
+					if i > 0 {
+						continue
+					}
+					switch r.String() {
+					case `"value"`:
+						answers++
+					case "-LOADING kollo is loading the dataset in memory":
+						loading++
+					default:
+						t.Fatalf("while loading, kollo said %v", r)
+					}
 				}
 			}
-			switch r[0].String() {
-			case `"value"`:
-				answers++
-			case "-LOADING kollo is loading the dataset in memory":
-				loading++
-			default:
-				t.Fatalf("while loading, kollo said %v", r[0])
+			first, _ := c.do("GET", "part:0")
+			for i := range 8 {
+				if r, _ := c.do("GET", fmt.Sprintf("part:%d", i)); r.String() != first.String() {
+					t.Fatalf("half a transaction got in while loading: %v and %v", first, r)
+				}
 			}
+			c.Close()
 		}
-		one, _ := c.do("GET", "one")
-		two, _ := c.do("GET", "two")
-		if one.String() != two.String() {
-			t.Fatalf("half a transaction got in while loading: %v and %v", one, two)
-		}
-		c.Close()
+		k.kill()
 	}
 	if loading == 0 {
 		t.Fatal("never caught it loading, so this proved nothing")
 	}
-	t.Logf("told %d times to wait, never told a lie", loading)
+	t.Logf("%d starts, told %d times to wait, never told a lie", starts, loading)
 }

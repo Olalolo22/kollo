@@ -27,6 +27,7 @@ func TestDyingDisk(t *testing.T) {
 	k.disk = newFakeDisk(t)
 	k.logSize = powerLogSize
 	k.startAndWait()
+	var rec record
 	c := k.dial()
 	c.want(t, "+OK", "SET", "a", "1")
 	touch(t, k, "broken")
@@ -46,6 +47,7 @@ func TestDyingDisk(t *testing.T) {
 	// The disk is replaced and kollo starts again. It may well find the
 	// second write, because the system still has it in memory. That's fine,
 	// but then it has to put it on disk before it tells anyone.
+	rec.collect(t, k)
 	os.Remove(filepath.Join(k.disk, "broken"))
 	k.startAndWait()
 	c = k.dial()
@@ -54,8 +56,9 @@ func TestDyingDisk(t *testing.T) {
 		t.Fatal(err)
 	}
 	k.kill()
+	rec.collect(t, k)
 	d := newDisk(nil)
-	for _, l := range readTrace(t, k.disk) {
+	for _, l := range rec.lines {
 		d.apply(l)
 	}
 	files := d.after(rand.New(rand.NewPCG(1, 1)), 0)
@@ -200,6 +203,36 @@ func TestDamagedFiles(t *testing.T) {
 	t.Logf("one bit flipped: refused to start %d times, last write dropped %d, no harm done %d", refused, short, unharmed)
 }
 
+// The disk quietly gets one bit wrong. Memory still has it right, so kollo
+// carries on, but it must notice before it throws the logs away: a tidy
+// snapshot made from a damaged log would bury the loss for good.
+func TestTidyingNoticesDamage(t *testing.T) {
+	k := newKollo(t, t.TempDir())
+	k.disk = newFakeDisk(t)
+	k.logSize = 8 << 10
+	k.startAndWait()
+	c := k.dial()
+	for i := range 600 {
+		if i == 20 {
+			touch(t, k, "rot")
+		}
+		c.want(t, "+OK", "SET", fmt.Sprintf("key%d", i), "value")
+	}
+	time.Sleep(200 * time.Millisecond)
+	if !strings.Contains(k.said.String(), "tidying failed, keeping every file") {
+		t.Errorf("it never noticed: %s", k.said)
+	}
+	for i := range 600 {
+		c.want(t, `"value"`, "GET", fmt.Sprintf("key%d", i))
+	}
+	k.kill()
+	k.mayStop = true
+	k.start()
+	if err := k.ready(); err == nil {
+		t.Error("it started again as if nothing had happened")
+	}
+}
+
 func TestOneKolloPerFolder(t *testing.T) {
 	k := newKollo(t, t.TempDir())
 	k.startAndWait()
@@ -207,7 +240,7 @@ func TestOneKolloPerFolder(t *testing.T) {
 	second.mayStop = true
 	second.start()
 	if err := second.ready(); err == nil || !strings.Contains(second.said.String(), "already using") {
-		t.Fatalf("a second kollo started on the same folder: %v", err)
+		t.Fatalf("two kollos in the same folder: %v", err)
 	}
 	k.dial().want(t, "+PONG", "PING")
 }
