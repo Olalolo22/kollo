@@ -17,6 +17,10 @@ void journal_start(const char *folder, size_t log_size, struct table *t, int wak
 bool journal_loaded(void);
 void journal_collect(void);
 
+// journal_landed is a quick glance: is there a saved frame to collect? The
+// bell says the same, but the loop only hears it once a round.
+bool journal_landed(void);
+
 // journal_room says whether this many bytes of records can be saved. Ask
 // before changing anything: once a write is accepted, it has a place to go.
 enum room {
@@ -32,9 +36,10 @@ enum room journal_room(size_t bytes);
 u64 journal_set(const char *key, u32 klen, const char *val, u32 vlen);
 
 // journal_push hands the open frame to the scribe, unless it's still busy
-// with the last one. Meanwhile the open frame keeps growing, so the slower the
-// disk, the more writes share each trip.
-void journal_push(void);
+// with the last one or there is nothing to save. It returns true if a frame
+// left. Until the next one can go, the open frame keeps growing, so the slower
+// the disk, the more writes share each trip.
+bool journal_push(void);
 
 // journal_frame returns the frame that must be on disk before anyone may hear
 // about this version, or 0 if it already is.

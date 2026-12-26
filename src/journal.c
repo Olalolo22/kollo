@@ -49,6 +49,9 @@ static struct {
     .for_loop = PTHREAD_COND_INITIALIZER,
 };
 
+// The last frame on disk. The one thing the loop may look at without the lock.
+static _Atomic u64 landed;
+
 // Set once, before the threads start.
 static int dir, wake;
 static size_t log_size;
@@ -85,6 +88,7 @@ static void *scribe(void *unused) {
 
 		pthread_mutex_lock(&shared.lock);
 		shared.busy = false;
+		landed = number;
 		pthread_cond_signal(&shared.for_loop);
 		ring();
 	}
@@ -532,6 +536,7 @@ void journal_start(const char *folder, size_t size, struct table *t, int bell) {
 }
 
 bool journal_loaded(void) { return loaded; }
+bool journal_landed(void) { return landed > saved_frame; }
 u64 journal_saved(void) { return saved_frame; }
 
 // Call with the lock held.
@@ -579,12 +584,12 @@ u64 journal_set(const char *key, u32 klen, const char *val, u32 vlen) {
 	return ++written;
 }
 
-void journal_push(void) {
+bool journal_push(void) {
 	// The scribe may be done already without us having noticed. Wait for
 	// journal_collect all the same, or replies to that frame are held up until
 	// the next one is saved too.
 	if (filling->len == FRAME_SIZE || saved_frame != pushed_frame)
-		return;
+		return false;
 	size_t records = filling->len - FRAME_SIZE;
 	int finished = -1;
 	pthread_mutex_lock(&shared.lock);
@@ -610,6 +615,7 @@ void journal_push(void) {
 	pushed_version = written;
 	filling = filling == &frames[0] ? &frames[1] : &frames[0];
 	frame_begin(filling);
+	return true;
 }
 
 u64 journal_frame(u64 version) {

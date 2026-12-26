@@ -73,7 +73,7 @@ static uint32_t record(enum what what, uint32_t file, uint64_t at, const void *p
 }
 
 __attribute__((constructor)) static void start(void) {
-	folder = getenv("FAKEDISK");
+	folder = getenv("FAKEDISK") ? strdup(getenv("FAKEDISK")) : NULL; // Redis moves its environment
 	if (!folder)
 		abort();
 	char path[4096];

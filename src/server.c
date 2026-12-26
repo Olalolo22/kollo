@@ -11,6 +11,8 @@
 #include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "commands.h"
@@ -36,17 +38,19 @@ struct conn {
 	struct conn *prev, *next;
 };
 
-static int poller, bell, clients, max_clients;
+static int poller, bell, timer, clients, max_clients;
 static volatile sig_atomic_t stopping;
 
 // Everyone who is waiting for the disk, one way or another.
 static struct conn waiting = {.prev = &waiting, .next = &waiting};
+static int waiters;
 
 // Closed connections are freed at the end of a round, because this round's
 // events may still mention them.
 static struct conn *closed;
 
 static void list(struct conn *k, bool want) {
+	waiters += want - k->listed;
 	if (want && !k->listed) {
 		k->next = &waiting;
 		k->prev = waiting.prev;
@@ -196,6 +200,31 @@ static void on_newcomer(int listener) {
 	clients++;
 }
 
+static u64 now(void) {
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000000000ull + t.tv_nsec;
+}
+
+// Everything that changed in a round goes to disk together. But right after a
+// frame has landed, the clients who were waiting for it are only just getting
+// their answers and are about to send their next write. If the next frame
+// leaves without them, they have to sit through two trips. So it waits until as
+// many clients are on board as last time, or for an eighth of a trip, whichever
+// comes first.
+static u64 left_at, wait_until;
+static int crowd;
+
+static void save(void) {
+	u64 t = now();
+	if (waiters < crowd && t < wait_until) {
+		timerfd_settime(timer, 0, &(struct itimerspec){.it_value.tv_nsec = wait_until - t}, NULL);
+		return;
+	}
+	if (journal_push())
+		left_at = t;
+}
+
 // on_bell runs when the scribe or the tidier has finished something.
 static void on_bell(void) {
 	u64 rings;
@@ -203,9 +232,15 @@ static void on_bell(void) {
 		// Someone else's ring already brought us here.
 	}
 	bool was = journal_loaded();
+	u64 saved = journal_saved();
 	journal_collect();
 	if (!was && journal_loaded())
 		note("ready, %zu keys", table.count);
+	if (was && journal_saved() != saved) {
+		u64 t = now(), trip = t - left_at;
+		crowd = waiters;
+		wait_until = t + (trip < 80000000 ? trip : 80000000) / 8;
+	}
 	// Serving a client can put it back at the end of the list, so stop at the
 	// one that was last when we started.
 	struct conn *last = waiting.prev;
@@ -213,6 +248,14 @@ static void on_bell(void) {
 		next = k == last ? &waiting : k->next;
 		client_release(&k->c);
 		serve(k);
+	}
+}
+
+// The timer only has to wake the loop, which then calls save.
+static void on_timer(void) {
+	u64 times;
+	if (read(timer, &times, sizeof times) < 0) {
+		// It was set again before we got here.
 	}
 }
 
@@ -267,9 +310,11 @@ int main(int argc, char **argv) {
 	int listener = listen_on(bind_to, port);
 	poller = epoll_create1(EPOLL_CLOEXEC);
 	bell = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
-	if (poller < 0 || bell < 0 ||
+	timer = timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC);
+	if (poller < 0 || bell < 0 || timer < 0 ||
 	    epoll_ctl(poller, EPOLL_CTL_ADD, listener, &(struct epoll_event){EPOLLIN, {.ptr = &listener}}) ||
-	    epoll_ctl(poller, EPOLL_CTL_ADD, bell, &(struct epoll_event){EPOLLIN, {.ptr = &bell}}))
+	    epoll_ctl(poller, EPOLL_CTL_ADD, bell, &(struct epoll_event){EPOLLIN, {.ptr = &bell}}) ||
+	    epoll_ctl(poller, EPOLL_CTL_ADD, timer, &(struct epoll_event){EPOLLIN, {.ptr = &timer}}))
 		die("epoll: %s", strerror(errno));
 	sigaction(SIGTERM, &(struct sigaction){.sa_handler = on_signal}, NULL);
 	sigaction(SIGINT, &(struct sigaction){.sa_handler = on_signal}, NULL);
@@ -288,11 +333,17 @@ int main(int argc, char **argv) {
 				on_newcomer(listener);
 			else if (who == &bell)
 				on_bell();
+			else if (who == &timer)
+				on_timer();
 			else
 				on_client(who, events[i].events);
+			// Don't make writers wait for the rest of the round.
+			if (journal_landed()) {
+				on_bell();
+				save();
+			}
 		}
-		// Everything this round changed goes to disk together.
-		journal_push();
+		save();
 		for (struct conn *k; (k = closed);) {
 			closed = k->next;
 			client_free(&k->c);
