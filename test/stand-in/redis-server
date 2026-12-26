@@ -1,0 +1,13 @@
+#!/bin/sh
+# Stands in for Redis in shorrt's tests, so that they run on kollo without a
+# single change. It keeps the address and the folder and drops the rest:
+# shorrt asks Redis to flush once a second, and kollo always flushes.
+while [ $# -gt 0 ]; do
+	case $1 in
+	--bind) bind=$2 ;;
+	--port) port=$2 ;;
+	--dir) dir=$2 ;;
+	esac
+	shift 2
+done
+exec "$(dirname "$0")/../../kollo" --bind "$bind" --port "$port" --dir "$dir"
