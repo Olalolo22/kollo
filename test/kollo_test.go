@@ -72,15 +72,17 @@ func (n *notes) String() string {
 
 var nextPort = atomic.Int64{}
 
-// freeAddr stays below the ports Linux hands out to clients. The usual trick
-// of asking for port 0 can give us one that a client then takes first.
+// freeAddr stays below the ports Linux hands out to clients. It knocks to see
+// if anyone is there. Opening the port to find out would keep it busy for a
+// moment, just when kollo wants it.
 func freeAddr() string {
 	for {
 		addr := fmt.Sprintf("127.0.0.1:%d", 10000+(int64(os.Getpid())*97+nextPort.Add(1))%20000)
-		if l, err := net.Listen("tcp", addr); err == nil {
-			l.Close()
+		c, err := net.Dial("tcp", addr)
+		if err != nil {
 			return addr
 		}
+		c.Close()
 	}
 }
 

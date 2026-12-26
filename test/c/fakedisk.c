@@ -9,14 +9,20 @@
 //	broken  every flush fails, as when a disk is dying
 //	full    files can't get any bigger
 //	slow    every flush takes this many microseconds longer
+//	rot     one bit of the next save lands wrong, once, and nobody is told
+//	kill    kollo is killed right after it renames something to a name that
+//	        starts with this
 //
 // The list goes to a file called trace in the same folder. Each line in it is
-// a small header, then the bytes.
+// a small header, then the bytes. Lines are written just before the real thing
+// happens, so after kill -9 the last line of each thread may be about something
+// that never did. disk_test.go sorts that out.
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -41,7 +47,7 @@ enum what {
 };
 
 struct line {
-	uint32_t what, file;
+	uint32_t what, file, thread, unused;
 	uint64_t at, len;
 };
 
@@ -58,7 +64,7 @@ static uint32_t record(enum what what, uint32_t file, uint64_t at, const void *p
 	pthread_mutex_lock(&lock);
 	if (what == OPEN)
 		file = ++handles;
-	struct line l = {what, file, at, n};
+	struct line l = {what, file, gettid(), 0, at, n};
 	struct iovec v[] = {{&l, sizeof l}, {(void *)p, n}};
 	if (trace >= 0 && writev(trace, v, 2) != (ssize_t)(sizeof l + n))
 		abort();
@@ -76,15 +82,22 @@ __attribute__((constructor)) static void start(void) {
 	record(START, 0, 0, NULL, 0);
 }
 
-static int told_to(const char *what) {
-	char path[4096], text[16] = "";
+static char *order(const char *what) {
+	static _Thread_local char text[32];
+	char path[4096];
 	snprintf(path, sizeof path, "%s/%s", folder, what);
 	int fd = REAL(openat)(AT_FDCWD, path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
-		return 0;
+		return NULL;
 	ssize_t n = read(fd, text, sizeof text - 1);
 	close(fd);
-	return n > 0 ? atoi(text) : 1;
+	text[n > 0 ? n : 0] = 0;
+	return text;
+}
+
+static int told_to(const char *what) {
+	char *text = order(what);
+	return text ? atoi(text) : 0;
 }
 
 // These are all the calls kollo uses to change files. power_test.go checks
@@ -109,6 +122,14 @@ ssize_t pwrite(int fd, const void *p, size_t n, off_t at) {
 		return -1;
 	}
 	record(WRITE, handle[fd], at, p, n);
+	if (at >= 64 && n < 4096 && told_to("rot")) {
+		char bad[4096], path[4096];
+		memcpy(bad, p, n);
+		bad[n / 2] ^= 1;
+		snprintf(path, sizeof path, "%s/rot", folder);
+		unlink(path);
+		return REAL(pwrite)(fd, bad, n, at);
+	}
 	return REAL(pwrite)(fd, p, n, at);
 }
 
@@ -129,14 +150,16 @@ int renameat(int a, const char *from, int b, const char *to) {
 	char names[512];
 	int n = snprintf(names, sizeof names, "%s%c%s", from, 0, to);
 	record(RENAME, 0, 0, names, n);
-	return REAL(renameat)(a, from, b, to);
+	int err = REAL(renameat)(a, from, b, to);
+	char *start = order("kill");
+	if (start && !strncmp(to, start, strlen(start)))
+		raise(SIGKILL);
+	return err;
 }
 
 int unlinkat(int dir, const char *name, int flags) {
-	int err = REAL(unlinkat)(dir, name, flags);
-	if (!err)
-		record(REMOVE, 0, 0, name, strlen(name));
-	return err;
+	record(REMOVE, 0, 0, name, strlen(name));
+	return REAL(unlinkat)(dir, name, flags);
 }
 
 int accept4(int listener, struct sockaddr *a, socklen_t *n, int flags) {
